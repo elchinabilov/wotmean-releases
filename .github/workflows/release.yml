@@ -1,5 +1,6 @@
-# Builds WotMean from its private source and publishes it.
-# Started by `pnpm app:release` there. This log is public, so commands stay quiet.
+# Builds WotMean for the Mac and Windows from its private source and publishes both, or neither.
+# Started by `pnpm app:release` there. This log and the artifacts are public, so commands
+# stay quiet and only the finished downloads are handed from job to job.
 name: Release
 
 on:
@@ -13,30 +14,37 @@ on:
         type: boolean
         default: false
 
-permissions:
-  contents: write # for the Releases page
+permissions: {}
 
-# A second release waits for the first one.
+# A second release waits for the first one. Dry runs publish nothing, so they never wait
+# and never take the place of a waiting release.
 concurrency:
-  group: release
+  group: ${{ inputs.publish && 'release' || github.run_id }}
+
+defaults:
+  run:
+    shell: bash # Git Bash on Windows
 
 jobs:
   mac:
     runs-on: xcode-27
     timeout-minutes: 60
     steps:
-      - name: Get the source
+      - &source
+        name: Get the source
         env:
           SOURCE_KEY: ${{ secrets.SOURCE_KEY }}
           COMMIT: ${{ inputs.commit }}
         run: |
           umask 077
-          printf '%s\n' "$SOURCE_KEY" > "$RUNNER_TEMP/source"
-          curl -sSf https://api.github.com/meta | jq -r '.ssh_keys[] | "github.com " + .' > "$RUNNER_TEMP/hosts"
-          export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/source -o IdentitiesOnly=yes -o UserKnownHostsFile=$RUNNER_TEMP/hosts"
-          git clone --quiet git@github.com:elchinabilov/wotmean.git "$RUNNER_TEMP/app"
-          git -C "$RUNNER_TEMP/app" checkout --quiet --detach "$COMMIT"
-          rm "$RUNNER_TEMP/source"
+          temp="${RUNNER_TEMP//\\//}" # Windows writes D:\a\_temp, and ssh needs D:/a/_temp
+          printf '%s\n' "$SOURCE_KEY" | tr -d '\r' > "$temp/source"
+          curl -sSf --retry 3 https://api.github.com/meta | jq -r '.ssh_keys[] | "github.com " + .' | tr -d '\r' > "$temp/hosts"
+          export GIT_SSH_COMMAND="ssh -i $temp/source -o IdentitiesOnly=yes -o UserKnownHostsFile=$temp/hosts"
+          # Without a first checkout, every file gets the line endings that $COMMIT asks for.
+          git clone --quiet --no-checkout git@github.com:elchinabilov/wotmean.git "$temp/app"
+          git -C "$temp/app" checkout --quiet --detach "$COMMIT"
+          rm "$temp/source"
 
       - name: Install the tools
         working-directory: ${{ runner.temp }}/app
@@ -73,13 +81,95 @@ jobs:
           security list-keychains -d user -s "$keychain" login.keychain-db
           rm "$RUNNER_TEMP/apple.p12"
 
-      - name: Build and publish
+      - name: Build
         working-directory: ${{ runner.temp }}/app
         env:
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
           APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
           APPLE_API_KEY_PATH: ${{ runner.temp }}/apple.p8
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          GH_TOKEN: ${{ github.token }}
+        run: node scripts/release.mjs build
+
+      - name: Hand over the files
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mac
+          path: ${{ runner.temp }}/app/src-tauri/target/publish
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - *source
+
+      - name: Install the tools
+        working-directory: ${{ runner.temp }}/app
+        run: |
+          corepack enable
+          pnpm install --frozen-lockfile --silent
+          rustup --quiet target add x86_64-pc-windows-msvc
+
+      # The tests read text from a picture. Without this they may find no language to read.
+      - name: Install English text recognition
+        continue-on-error: true
+        timeout-minutes: 10
+        run: |
+          powershell -NoProfile -Command '$ErrorActionPreference = "Stop"; Add-WindowsCapability -Online -Name Language.OCR~~~en-US~0.0.1.0 | Out-Null' \
+            || echo "::warning::English text recognition could not be installed."
+
+      - name: Prepare the update key
+        env:
+          UPDATE_KEY: ${{ secrets.UPDATE_KEY }}
+        run: |
+          [ -n "$UPDATE_KEY" ] || { echo "::error::The secret UPDATE_KEY is missing."; exit 1; }
+          umask 077
+          home="${USERPROFILE//\\//}"
+          mkdir -p "$home/.tauri"
+          printf '%s' "$UPDATE_KEY" > "$home/.tauri/wotmean.key"
+
+      - name: Build
+        working-directory: ${{ runner.temp }}/app
+        run: node scripts/release.mjs build
+
+      # After a dry run, this is where to get the installer.
+      - name: Hand over the files
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows
+          path: ${{ runner.temp }}/app/src-tauri/target/publish
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+  # Runs only when both builds succeeded. In a dry run it checks their files and stops.
+  publish:
+    needs: [mac, windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write # for the Releases page
+    steps:
+      - *source
+
+      - name: Install the tools
+        working-directory: ${{ runner.temp }}/app
+        run: |
+          corepack enable
+          pnpm install --frozen-lockfile --silent
+
+      - name: Get the files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: ${{ runner.temp }}/app/src-tauri/target/publish
+          merge-multiple: true
+
+      - name: Publish
+        working-directory: ${{ runner.temp }}/app
+        env:
+          # A dry run does not get what it needs to publish.
+          CLOUDFLARE_API_TOKEN: ${{ inputs.publish && secrets.CLOUDFLARE_API_TOKEN || '' }}
+          GH_TOKEN: ${{ inputs.publish && github.token || '' }}
           DRY_RUN: ${{ !inputs.publish && '--dry-run' || '' }}
-        run: node scripts/release.mjs $DRY_RUN
+        run: node scripts/release.mjs publish $DRY_RUN
