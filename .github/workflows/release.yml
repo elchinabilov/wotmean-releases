@@ -29,10 +29,11 @@ jobs:
         env:
           SOURCE_KEY: ${{ secrets.SOURCE_KEY }}
           COMMIT: ${{ inputs.commit }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           umask 077
           printf '%s\n' "$SOURCE_KEY" > "$RUNNER_TEMP/source"
-          curl -sSf https://api.github.com/meta | jq -r '.ssh_keys[] | "github.com " + .' > "$RUNNER_TEMP/hosts"
+          curl -sSf -H "Authorization: Bearer $GH_TOKEN" https://api.github.com/meta | jq -r '.ssh_keys[] | "github.com " + .' > "$RUNNER_TEMP/hosts"
           export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/source -o IdentitiesOnly=yes -o UserKnownHostsFile=$RUNNER_TEMP/hosts"
           git clone --quiet git@github.com:elchinabilov/wotmean.git "$RUNNER_TEMP/app"
           git -C "$RUNNER_TEMP/app" checkout --quiet --detach "$COMMIT"
