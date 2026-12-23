@@ -1,0 +1,85 @@
+# Builds WotMean from its private source and publishes it.
+# Started by `pnpm app:release` there. This log is public, so commands stay quiet.
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: Commit of the source
+        required: true
+      publish:
+        description: Publish it to users
+        type: boolean
+        default: false
+
+permissions:
+  contents: write # for the Releases page
+
+# A second release waits for the first one.
+concurrency:
+  group: release
+
+jobs:
+  mac:
+    runs-on: xcode-27
+    timeout-minutes: 60
+    steps:
+      - name: Get the source
+        env:
+          SOURCE_KEY: ${{ secrets.SOURCE_KEY }}
+          COMMIT: ${{ inputs.commit }}
+        run: |
+          umask 077
+          printf '%s\n' "$SOURCE_KEY" > "$RUNNER_TEMP/source"
+          curl -sSf https://api.github.com/meta | jq -r '.ssh_keys[] | "github.com " + .' > "$RUNNER_TEMP/hosts"
+          export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/source -o IdentitiesOnly=yes -o UserKnownHostsFile=$RUNNER_TEMP/hosts"
+          git clone --quiet git@github.com:elchinabilov/wotmean.git "$RUNNER_TEMP/app"
+          git -C "$RUNNER_TEMP/app" checkout --quiet --detach "$COMMIT"
+          rm "$RUNNER_TEMP/source"
+
+      - name: Install the tools
+        working-directory: ${{ runner.temp }}/app
+        run: |
+          corepack enable
+          pnpm install --frozen-lockfile --silent
+          rustup --quiet target add aarch64-apple-darwin x86_64-apple-darwin
+
+      - name: Prepare the signing keys
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_API_KEY_FILE: ${{ secrets.APPLE_API_KEY_FILE }}
+          UPDATE_KEY: ${{ secrets.UPDATE_KEY }}
+        run: |
+          missing=
+          for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_API_KEY_FILE UPDATE_KEY; do
+            [ -n "${!name}" ] || { echo "::error::The secret $name is missing."; missing=1; }
+          done
+          [ -z "$missing" ] || exit 1
+          umask 077
+          mkdir -p ~/.tauri
+          printf '%s' "$UPDATE_KEY" > ~/.tauri/wotmean.key
+          printf '%s\n' "$APPLE_API_KEY_FILE" > "$RUNNER_TEMP/apple.p8"
+          printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/apple.p12"
+
+          keychain="$RUNNER_TEMP/release.keychain-db"
+          password=$(uuidgen)
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 7200 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$RUNNER_TEMP/apple.p12" -k "$keychain" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" login.keychain-db
+          rm "$RUNNER_TEMP/apple.p12"
+
+      - name: Build and publish
+        working-directory: ${{ runner.temp }}/app
+        env:
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_PATH: ${{ runner.temp }}/apple.p8
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          DRY_RUN: ${{ !inputs.publish && '--dry-run' || '' }}
+        run: node scripts/release.mjs $DRY_RUN
