@@ -35,11 +35,12 @@ jobs:
         env:
           SOURCE_KEY: ${{ secrets.SOURCE_KEY }}
           COMMIT: ${{ inputs.commit }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           umask 077
           temp="${RUNNER_TEMP//\\//}" # Windows writes D:\a\_temp, and ssh needs D:/a/_temp
           printf '%s\n' "$SOURCE_KEY" | tr -d '\r' > "$temp/source"
-          curl -sSf --retry 3 https://api.github.com/meta | jq -r '.ssh_keys[] | "github.com " + .' | tr -d '\r' > "$temp/hosts"
+          curl -sSf --retry 3 -H "Authorization: Bearer $GH_TOKEN" https://api.github.com/meta | jq -r '.ssh_keys[] | "github.com " + .' | tr -d '\r' > "$temp/hosts"
           export GIT_SSH_COMMAND="ssh -i $temp/source -o IdentitiesOnly=yes -o UserKnownHostsFile=$temp/hosts"
           # Without a first checkout, every file gets the line endings that $COMMIT asks for.
           git clone --quiet --no-checkout git@github.com:elchinabilov/wotmean.git "$temp/app"
