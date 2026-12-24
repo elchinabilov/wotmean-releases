@@ -1,0 +1,61 @@
+# Sometimes GitHub finds no free Mac for 15 minutes and gives up: "The job was not acquired by
+# Runner of type hosted even after multiple attempts". Then this runs the lost jobs of the
+# release again, up to 5 attempts in all. Jobs that succeeded keep their files.
+# A real failure, such as a failed test or build, is never repeated.
+name: Retry
+
+on:
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+
+permissions: {}
+
+# One watcher per release. Another one waits, then sees that there is nothing left to do.
+concurrency:
+  group: retry-${{ github.event.workflow_run.id }}
+
+jobs:
+  retry:
+    if: github.event.workflow_run.conclusion == 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    permissions:
+      actions: write # to run the jobs again
+      checks: read # for the error messages
+    steps:
+      - name: Run again the jobs that got no machine
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: repos/${{ github.repository }}/actions/runs/${{ github.event.workflow_run.id }}
+          CHECKS: repos/${{ github.repository }}/check-runs
+          MAX_ATTEMPTS: 5
+        shell: bash
+        run: |
+          while true; do
+            read -r status conclusion attempt < <(gh api "$RUN" -q '[.status, .conclusion // "none", .run_attempt] | join(" ")') || true
+            if [ "$status" != completed ]; then
+              sleep 60
+              continue
+            fi
+            echo "Attempt $attempt: $conclusion"
+            [ "$conclusion" = failure ] || exit 0
+
+            jobs=$(gh api "$RUN/jobs?filter=latest" -q '.jobs[] | select(.conclusion != "success" and .conclusion != "skipped") | .id')
+            [ -n "$jobs" ] || exit 0
+            for job in $jobs; do
+              messages=$(gh api "$CHECKS/$job/annotations" -q '.[].message')
+              if [[ "$messages" != *"job was not acquired by Runner"* ]]; then
+                echo "Job $job failed for another reason, so it is not repeated."
+                exit 0
+              fi
+            done
+
+            if [ "$attempt" -ge "$MAX_ATTEMPTS" ]; then
+              echo "::error::GitHub had no free machine in $attempt attempts. Try again later."
+              exit 1
+            fi
+            echo "GitHub had no free machine. Starting attempt $((attempt + 1))."
+            gh api --method POST "$RUN/rerun-failed-jobs" --silent
+            sleep 60 # until the run shows the new attempt
+          done
